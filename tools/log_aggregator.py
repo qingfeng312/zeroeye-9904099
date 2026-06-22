@@ -52,6 +52,12 @@ from collections import defaultdict, Counter
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 logger = logging.getLogger("log_aggregator")
 
+SECRET_VALUE_PATTERN = re.compile(
+    r'(?i)\b(?:api[_-]?key|token|secret|password|authorization|bearer)\b'
+    r'\s*[:=]\s*["\']?[^"\'\s,;]+'
+)
+LONG_SECRET_PATTERN = re.compile(r'\b(?:0x[a-fA-F0-9]{32,}|[A-Za-z0-9_=-]{32,})\b')
+
 # ---------------------------------------------------------------------------
 # LOG PARSERS
 # ---------------------------------------------------------------------------
@@ -206,6 +212,7 @@ class LogAggregator:
     def __init__(self):
         self.parsers = [JSONLogParser(), TextLogParser(), NginxLogParser()]
         self.entries: List[Dict[str, Any]] = []
+        self.parse_errors: List[Dict[str, Any]] = []
         self.level_counts: Counter = Counter()
         self.service_counts: Counter = Counter()
         self.hourly_counts: Counter = Counter()
@@ -218,13 +225,13 @@ class LogAggregator:
         try:
             if filepath.endswith('.gz'):
                 with gzip.open(filepath, 'rt', errors='replace') as f:
-                    for line in f:
-                        if self._parse_line(line):
+                    for line_number, line in enumerate(f, start=1):
+                        if self._parse_line(line, filepath, line_number):
                             parsed_count += 1
             else:
                 with open(filepath, 'r', errors='replace') as f:
-                    for line in f:
-                        if self._parse_line(line):
+                    for line_number, line in enumerate(f, start=1):
+                        if self._parse_line(line, filepath, line_number):
                             parsed_count += 1
         except Exception as e:
             logger.error(f"Error processing {filepath}: {e}")
@@ -240,7 +247,13 @@ class LogAggregator:
             logger.debug(f"  {filepath.name}: {count} entries")
         return total
 
-    def _parse_line(self, line: str) -> bool:
+    def _parse_line(
+        self,
+        line: str,
+        filepath: Optional[str] = None,
+        line_number: Optional[int] = None,
+    ) -> bool:
+        self._record_json_parse_error_if_needed(line, filepath, line_number)
         for parser in self.parsers:
             entry = parser.parse(line)
             if entry:
@@ -261,6 +274,47 @@ class LogAggregator:
                     self.error_patterns[msg] += 1
                 return True
         return False
+
+    def _record_json_parse_error_if_needed(
+        self,
+        line: str,
+        filepath: Optional[str],
+        line_number: Optional[int],
+    ) -> None:
+        stripped = line.strip()
+        if not stripped or stripped[0] not in "{[":
+            return
+
+        try:
+            decoded = json.loads(stripped)
+            if not isinstance(decoded, dict):
+                self._record_parse_error(
+                    parser_type="json",
+                    filepath=filepath,
+                    line_number=line_number,
+                    error="JSON log entry must be an object",
+                )
+        except json.JSONDecodeError as e:
+            self._record_parse_error(
+                parser_type="json",
+                filepath=filepath,
+                line_number=line_number,
+                error=str(e),
+            )
+
+    def _record_parse_error(
+        self,
+        parser_type: str,
+        filepath: Optional[str],
+        line_number: Optional[int],
+        error: str,
+    ) -> None:
+        self.parse_errors.append({
+            'parser_type': parser_type,
+            'file_path': filepath or '<unknown>',
+            'line_number': line_number or 0,
+            'error': sanitize_error_message(error),
+        })
 
     def get_summary(self) -> Dict[str, Any]:
         return {
@@ -359,6 +413,18 @@ class LogAggregator:
             }, f, indent=2, default=str)
         logger.info(f"Report exported to {output_path}")
 
+    def export_parse_error_report(self, output_path: str):
+        by_parser = Counter(error['parser_type'] for error in self.parse_errors)
+        report = {
+            'generated_at': datetime.now(timezone.utc).isoformat(),
+            'total_failures': len(self.parse_errors),
+            'by_parser': dict(sorted(by_parser.items())),
+            'failures': self.parse_errors,
+        }
+        with open(output_path, 'w') as f:
+            json.dump(report, f, indent=2, sort_keys=True)
+        logger.info(f"Parse error report exported to {output_path}")
+
     def generate_html_report(self, output_path: str):
         summary = self.get_summary()
         html = f"""<!DOCTYPE html>
@@ -410,6 +476,7 @@ def parse_args():
     parser.add_argument("--dir", help="Directory containing log files")
     parser.add_argument("--output", "-o", default="log_report.json", help="Output file path")
     parser.add_argument("--format", choices=["json", "csv", "html"], default="json", help="Output format")
+    parser.add_argument("--parse-error-report", help="Write sanitized parse failures to this JSON file")
     parser.add_argument("--search", help="Search for a string in logs")
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose output")
     return parser.parse_args()
@@ -459,7 +526,16 @@ def main():
     else:
         aggregator.export_json(args.output)
 
+    if args.parse_error_report:
+        aggregator.export_parse_error_report(args.parse_error_report)
+
     return 0
+
+
+def sanitize_error_message(message: str) -> str:
+    sanitized = SECRET_VALUE_PATTERN.sub("[redacted]", message)
+    sanitized = LONG_SECRET_PATTERN.sub("[redacted]", sanitized)
+    return sanitized[:240]
 
 
 if __name__ == "__main__":
